@@ -38,8 +38,6 @@ ALLOWED_KIND = {"edit", "create"}
 # would accept "evil\n".
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 ID_MAX_LEN = 100
-# Bounds what prune reads from a file it may not own; a larger file is kept.
-NODE_READ_LIMIT = 16 * 1024 * 1024
 # Recognize EVERY fence opening — bare ``` and language-tagged (```python, ```sh, …) — as
 # an opening. Recognizing only bare/```json openings desyncs fence pairing on any plan that
 # has language-tagged code blocks before its manifest (the tagged opening isn't matched but
@@ -127,15 +125,13 @@ def node_id_of(name):
 
 def _holds_node(path, node_id):
     """True only if `path` is a regular file, not a link, holding the node `node_id`."""
+    # The read is unbounded: a node is as large as its manifest entry made it.
     if path.is_symlink():
         return False
     try:
         with path.open("rb") as f:
-            raw = f.read(NODE_READ_LIMIT + 1)
-        if len(raw) > NODE_READ_LIMIT:
-            return False
-        node = json.loads(raw.decode("utf-8"))
-    except (OSError, ValueError, RecursionError):
+            node = json.loads(f.read().decode("utf-8"))
+    except (OSError, ValueError, RecursionError, MemoryError):
         return False
     return (
         isinstance(node, dict)

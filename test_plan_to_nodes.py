@@ -1,6 +1,7 @@
 # test_plan_to_nodes.py
 import importlib.util
 import json
+import os
 import pathlib
 import random
 import string
@@ -499,7 +500,7 @@ def _without(key):
         _without("files"),
         _without("change"),
         _without("accept"),
-        _node_text("a").encode() + b" " * (16 * 1024 * 1024),
+        _node_text("a").encode().replace(b'"change": "c"', b'"change": "\xff"'),
     ],
     ids=[
         "not-json",
@@ -512,7 +513,7 @@ def _without(key):
         "no-files",
         "no-change",
         "no-accept",
-        "oversized",
+        "node-but-for-one-bad-byte",
     ],
 )
 def test_a_writable_name_with_foreign_content_is_kept_and_named(tmp_path, capsys, content):
@@ -536,12 +537,13 @@ def test_a_date_stamped_executor_log_survives(tmp_path):
     assert log.read_text() == '{"status": "done"}'
 
 
-def test_an_unreadable_file_is_kept_and_named(tmp_path, capsys, monkeypatch):
+@pytest.mark.parametrize("error", [PermissionError, MemoryError])
+def test_an_unreadable_file_is_kept_and_named(tmp_path, capsys, monkeypatch, error):
     out = tmp_path / "out"
     ptn.emit(_manifest("a", "b"), out)
 
     def refuse(self, *args, **kwargs):
-        raise PermissionError(13, "Permission denied", str(self))
+        raise error
 
     monkeypatch.setattr(pathlib.Path, "open", refuse)
     monkeypatch.setattr(pathlib.Path, "write_text", lambda self, data: None)
@@ -563,6 +565,29 @@ def test_a_symlink_with_a_writable_name_is_left_alone_and_named(tmp_path, capsys
     assert (out / "07-a.json").is_symlink() and (out / "08-a.json").is_symlink()
     err = capsys.readouterr().err
     assert "07-a.json" in err and "08-a.json" in err
+
+
+def test_a_very_large_node_slicr_wrote_is_still_pruned(tmp_path):
+    out = tmp_path / "out"
+    big = _manifest("big")
+    big[0]["change"] = "\u00e9" * 3_000_000
+    ptn.emit(big, out)
+    _, pruned = ptn.emit([], out)
+    assert pruned == ["01-big.json"]
+
+
+def test_a_fifo_with_a_node_name_is_never_opened(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    os.mkfifo(out / "07-a.json")
+    plan = tmp_path / "plan.md"
+    plan.write_text(PLAN)
+    # A subprocess with a timeout: opening a FIFO blocks until a writer appears.
+    run = subprocess.run(
+        [sys.executable, SCRIPT, str(plan), str(out)], capture_output=True, timeout=30
+    )
+    assert run.returncode == 0
+    assert (out / "07-a.json").is_fifo()
 
 
 def test_a_manifest_that_does_not_validate_deletes_nothing(tmp_path):

@@ -157,10 +157,10 @@ shorter re-plan silently executed the tail of the old one (slicr#5). The delete 
 direct children that are regular files, carry a name emit could itself have written, and hold
 that node. The name is `NN-<id>.json`: `NN` counts from 1, zero-padded to two digits and never
 further (`01`…`99`, `100`…), and `<id>` passes the `id` rule above. The content is a JSON object
-whose `id` equals the one in the name and which has `files`, `change` and `accept`, read up to
-16 MiB. A symlink, or a file with a writable name and any other content (unreadable, not UTF-8,
-not JSON, another `id`, over the limit), is kept and named on stderr, because an executor that
-globs the directory may still pick it up. Exit code and stdout are unaffected. Validation runs
+whose `id` equals the one in the name and which has `files`, `change` and `accept`, whatever
+its size. A symlink or other file under a writable name that does not meet this (unreadable, not
+UTF-8, not JSON, another `id`) is kept and named on stderr, because an executor that globs the
+directory may still pick it up; a directory or FIFO there is kept silently. Exit code and stdout are unaffected. Validation runs
 before the directory is touched at all, so a re-plan that is *rejected* leaves the previous run
 exactly as it was rather than losing it on the way to raising. **Every** output path is resolved
 and checked before the prune, not as each write happens — `compute_nodes` is not the only thing
