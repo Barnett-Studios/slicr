@@ -38,10 +38,6 @@ ALLOWED_KIND = {"edit", "create"}
 # would accept "evil\n".
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 ID_MAX_LEN = 100
-# The shape emit() writes, and therefore the only shape it will delete when pruning a
-# previous run's output (slicr#5). Kept in lockstep with the f-string in compute_nodes:
-# `\d+` rather than `\d\d` because the counter is zero-padded to two, not capped at two.
-NODE_FILE_RE = re.compile(r"\d+-[A-Za-z0-9][A-Za-z0-9._-]*\.json")
 # Recognize EVERY fence opening — bare ``` and language-tagged (```python, ```sh, …) — as
 # an opening. Recognizing only bare/```json openings desyncs fence pairing on any plan that
 # has language-tagged code blocks before its manifest (the tagged opening isn't matched but
@@ -97,6 +93,53 @@ def extract_manifest(text):
     return []
 
 
+def id_problem(node_id):
+    """Why the non-empty string `node_id` cannot be a node id, or None if it can."""
+    if len(node_id) > ID_MAX_LEN:
+        return f"exceeds {ID_MAX_LEN} characters ({len(node_id)})"
+    if not ID_RE.fullmatch(node_id):
+        return (
+            f"{node_id!r} is not a path-safe slug "
+            f"(must match {ID_RE.pattern} — no path separators, no leading dot)"
+        )
+    return None
+
+
+def node_filename(n, node_id):
+    """The filename of the n-th local node, counting from 1."""
+    return f"{n:02d}-{node_id}.json"
+
+
+def node_id_of(name):
+    """The id if node_filename returns exactly `name` for a valid n and id, else None."""
+    digits, _, rest = name.partition("-")
+    node_id = rest.removesuffix(".json")
+    writable = (
+        digits.isdecimal()
+        and int(digits) >= 1
+        and id_problem(node_id) is None
+        and name == node_filename(int(digits), node_id)
+    )
+    return node_id if writable else None
+
+
+def _holds_node(path, node_id):
+    """True only if `path` is a regular file, not a link, holding the node `node_id`."""
+    # The read is unbounded: a node is as large as its manifest entry made it.
+    if path.is_symlink():
+        return False
+    try:
+        with path.open("rb") as f:
+            node = json.loads(f.read().decode("utf-8"))
+    except (OSError, ValueError, RecursionError, MemoryError):
+        return False
+    return (
+        isinstance(node, dict)
+        and node.get("id") == node_id
+        and {"files", "change", "accept"} <= node.keys()
+    )
+
+
 def validate_entry(e, idx):
     for key in ("id", "files", "change", "accept"):
         if key not in e:
@@ -106,16 +149,10 @@ def validate_entry(e, idx):
     # divergence is unknown-key leniency; the schema is strict there, this is not).
     if not isinstance(e["id"], str) or not e["id"]:
         raise ValueError(f"entry {idx}: 'id' must be a non-empty string")
-    if len(e["id"]) > ID_MAX_LEN:
-        # Bounded here so an over-long id fails as a bad manifest rather than as an
-        # OSError(File name too long) at the write, which main()'s except ValueError
-        # would not catch.
-        raise ValueError(f"entry {idx}: 'id' exceeds {ID_MAX_LEN} characters ({len(e['id'])})")
-    if not ID_RE.fullmatch(e["id"]):
-        raise ValueError(
-            f"entry {idx}: 'id' {e['id']!r} is not a path-safe slug "
-            f"(must match {ID_RE.pattern} — no path separators, no leading dot)"
-        )
+    # Refused here, as a bad manifest, rather than surfacing as an OSError at the write.
+    problem = id_problem(e["id"])
+    if problem:
+        raise ValueError(f"entry {idx}: 'id' {problem}")
     if not isinstance(e["change"], str):
         raise ValueError(f"entry {idx} ({e['id']}): 'change' must be a string")
     if not isinstance(e["accept"], str) or not e["accept"]:
@@ -237,7 +274,7 @@ def compute_nodes(manifest):
         if not e.get("local", False):
             continue
         n += 1
-        nodes.append((f"{n:02d}-{e['id']}.json", to_node(e)))
+        nodes.append((node_filename(n, e["id"]), to_node(e)))
     return nodes
 
 
@@ -294,17 +331,21 @@ def prune_stale_nodes(out, keep):
 
     Deliberately narrow, because this deletes files:
       * direct children only, never a walk;
-      * only names matching the `NN-<id>.json` shape this script itself emits, so anything
-        else in the directory — a README, a log, an executor's own state — is untouched;
+      * only names this script could itself have written, holding that node; any other
+        file or symlink under such a name is kept and named on stderr;
       * `keep` spares the files just written, so a node whose identity is unchanged is
         never briefly absent.
     """
     pruned = []
     for p in sorted(out.iterdir()):
-        if p.name in keep or not NODE_FILE_RE.fullmatch(p.name) or not p.is_file():
+        node_id = node_id_of(p.name)
+        if p.name in keep or node_id is None or not (p.is_symlink() or p.is_file()):
             continue
-        p.unlink()
-        pruned.append(p.name)
+        if _holds_node(p, node_id):
+            p.unlink()
+            pruned.append(p.name)
+        else:
+            print(f"kept {p.name}: not a node slicr wrote", file=sys.stderr)
     return pruned
 
 

@@ -154,8 +154,13 @@ or structurally bad — is a hard `FAILURE(bad_manifest)` (exit 1), per the tabl
 run left behind and the new manifest no longer contains, and names them on stdout. An executor
 globs that directory, so a node the plan dropped or renamed is a node that still *runs* — a
 shorter re-plan silently executed the tail of the old one (slicr#5). The delete is bounded to
-direct children whose names match the `NN-<id>.json` shape emit itself writes: a README, a log,
-or an executor's own state file in the same directory is not slicr's to remove. Validation runs
+direct children that are regular files, carry a name emit could itself have written, and hold
+that node. The name is `NN-<id>.json`: `NN` counts from 1, zero-padded to two digits and never
+further (`01`…`99`, `100`…), and `<id>` passes the `id` rule above. The content is a JSON object
+whose `id` equals the one in the name and which has `files`, `change` and `accept`, whatever
+its size. A symlink or other file under a writable name that does not meet this (unreadable, not
+UTF-8, not JSON, another `id`) is kept and named on stderr, because an executor that globs the
+directory may still pick it up; a directory or FIFO there is kept silently. Exit code and stdout are unaffected. Validation runs
 before the directory is touched at all, so a re-plan that is *rejected* leaves the previous run
 exactly as it was rather than losing it on the way to raising. **Every** output path is resolved
 and checked before the prune, not as each write happens — `compute_nodes` is not the only thing
