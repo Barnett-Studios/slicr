@@ -2,6 +2,8 @@
 import importlib.util
 import json
 import pathlib
+import random
+import string
 import subprocess
 import sys
 
@@ -402,6 +404,10 @@ def _manifest(*ids):
     ]
 
 
+def _node_text(node_id):
+    return json.dumps(ptn.to_node(_manifest(node_id)[0]))
+
+
 def _node_files(out):
     return sorted(p.name for p in out.iterdir())
 
@@ -440,15 +446,123 @@ def test_prune_leaves_everything_that_is_not_a_node_file(tmp_path):
         # The two that pin fullmatch over search: both CONTAIN a node-shaped name.
         "notes-01-a.json",
         "01-a.json.bak",
+        # Each differs from the writable `01-a.json` in one property only.
+        "1-a.json",
+        "00-a.json",
+        "001-a.json",
+        f"01-{'a' * (ptn.ID_MAX_LEN + 1)}.json",
     ]
     for name in keepers:
-        (out / name).write_text("x")
+        # Real node content, so that only the name can be what saves each file.
+        node_id = name.partition("-")[2].removesuffix(".json") or "a"
+        (out / name).write_text(_node_text(node_id))
     (out / "sub").mkdir()
     (out / "sub" / "02-nested.json").write_text("x")  # not a direct child
     (out / "03-dir.json").mkdir()  # matches the name shape but is not a file
     ptn.emit(_manifest("a"), out)
     assert _node_files(out) == sorted([*keepers, "01-a.json", "sub", "03-dir.json"])
     assert (out / "sub" / "02-nested.json").exists(), "pruning must not walk into subdirectories"
+
+
+def test_every_name_emit_writes_is_pruned_by_the_next_run(tmp_path):
+    rng = random.Random(21)
+    head = string.ascii_letters + string.digits
+    ids = ["a", "Z", "9", "a-._", "09-01-executor", "x.json", "a" * ptn.ID_MAX_LEN]
+    ids += [
+        rng.choice(head) + "".join(rng.choices(head + "._-", k=rng.randrange(ptn.ID_MAX_LEN)))
+        for _ in range(300)
+    ]
+    out = tmp_path / "out"
+    written, _ = ptn.emit(_manifest(*ids), out)
+    assert any(name.startswith("100-") for name in written)
+    _, pruned = ptn.emit([], out)
+    assert pruned == sorted(written)
+    assert _node_files(out) == []
+
+
+def _without(key):
+    node = json.loads(_node_text("a"))
+    del node[key]
+    return json.dumps(node).encode()
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"executor state",
+        b"\xff\xfe",
+        b"[]",
+        b'"a"',
+        b"[" * 100_000,
+        _node_text("b").encode(),
+        _without("id"),
+        _without("files"),
+        _without("change"),
+        _without("accept"),
+        _node_text("a").encode() + b" " * (16 * 1024 * 1024),
+    ],
+    ids=[
+        "not-json",
+        "not-utf8",
+        "array",
+        "string",
+        "deeply-nested",
+        "wrong-id",
+        "no-id",
+        "no-files",
+        "no-change",
+        "no-accept",
+        "oversized",
+    ],
+)
+def test_a_writable_name_with_foreign_content_is_kept_and_named(tmp_path, capsys, content):
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "07-a.json").write_bytes(content)
+    _, pruned = ptn.emit(_manifest("z"), out)
+    assert pruned == []
+    assert (out / "07-a.json").read_bytes() == content
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert len(captured.err.splitlines()) == 1 and "07-a.json" in captured.err
+
+
+def test_a_date_stamped_executor_log_survives(tmp_path):
+    out = tmp_path / "out"
+    out.mkdir()
+    log = out / "2026-09-01-executor.json"
+    log.write_text('{"status": "done"}')
+    ptn.emit(_manifest("a"), out)
+    assert log.read_text() == '{"status": "done"}'
+
+
+def test_an_unreadable_file_is_kept_and_named(tmp_path, capsys, monkeypatch):
+    out = tmp_path / "out"
+    ptn.emit(_manifest("a", "b"), out)
+
+    def refuse(self, *args, **kwargs):
+        raise PermissionError(13, "Permission denied", str(self))
+
+    monkeypatch.setattr(pathlib.Path, "open", refuse)
+    monkeypatch.setattr(pathlib.Path, "write_text", lambda self, data: None)
+    _, pruned = ptn.emit(_manifest("a"), out)
+    assert pruned == []
+    assert (out / "02-b.json").exists()
+    assert "02-b.json" in capsys.readouterr().err
+
+
+def test_a_symlink_with_a_writable_name_is_left_alone_and_named(tmp_path, capsys):
+    out = tmp_path / "out"
+    out.mkdir()
+    target = tmp_path / "node"
+    target.write_text(_node_text("a"))
+    (out / "07-a.json").symlink_to(target)
+    (out / "08-a.json").symlink_to(tmp_path / "missing")
+    _, pruned = ptn.emit(_manifest("z"), out)
+    assert pruned == []
+    assert (out / "07-a.json").is_symlink() and (out / "08-a.json").is_symlink()
+    err = capsys.readouterr().err
+    assert "07-a.json" in err and "08-a.json" in err
 
 
 def test_a_manifest_that_does_not_validate_deletes_nothing(tmp_path):
@@ -598,8 +712,8 @@ def test_emit_validates_every_target_before_it_deletes_anything(tmp_path):
     out.mkdir()
     stale_a = out / "08-stale.json"
     stale_b = out / "09-stale.json"
-    stale_a.write_text("{}")
-    stale_b.write_text("{}")
+    stale_a.write_text(_node_text("stale"))
+    stale_b.write_text(_node_text("stale"))
     outside = tmp_path / "outside"
     outside.mkdir()
     # In `keep` (it is the node about to be written), so prune_stale_nodes will not remove it.
@@ -617,7 +731,7 @@ def test_control_emit_still_prunes_and_writes_on_a_good_run(tmp_path):
     """The control for the one above: hoisting validation must not stop the prune happening."""
     out = tmp_path / "out"
     out.mkdir()
-    (out / "08-stale.json").write_text("{}")
+    (out / "08-stale.json").write_text(_node_text("stale"))
     written, pruned = ptn.emit(_manifest_one_local_node(), out)
     assert written == ["01-alpha.json"], written
     assert "08-stale.json" in pruned, pruned
